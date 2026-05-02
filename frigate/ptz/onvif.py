@@ -511,6 +511,13 @@ class OnvifController:
 
         self.cams[camera_name]["active"] = True
         self.ptz_metrics[camera_name].motor_stopped.clear()
+        # Reset position tracker so a stale stable_since from the previous move doesn't
+        # immediately re-trigger motor_stopped on the first poll after this command.
+        # track_zoom=False: zoom noise must not affect pan/tilt stability detection.
+        if camera_name in self.position_tracker:
+            self.position_tracker[camera_name]['stable_since'] = None
+            self.position_tracker[camera_name]['last_position'] = None
+            self.position_tracker[camera_name]['track_zoom'] = False
         logger.debug(
             f"{camera_name}: PTZ start time: {self.ptz_metrics[camera_name].frame_time.value}"
         )
@@ -639,6 +646,12 @@ class OnvifController:
 
         self.cams[camera_name]["active"] = True
         self.ptz_metrics[camera_name].motor_stopped.clear()
+        # Reset position tracker so a stale stable_since from the previous move doesn't
+        # immediately re-trigger motor_stopped on the first poll after this command.
+        if camera_name in self.position_tracker:
+            self.position_tracker[camera_name]['stable_since'] = None
+            self.position_tracker[camera_name]['last_position'] = None
+            self.position_tracker[camera_name]['track_zoom'] = True
         logger.debug(
             f"{camera_name}: PTZ start time: {self.ptz_metrics[camera_name].frame_time.value}"
         )
@@ -865,16 +878,17 @@ class OnvifController:
             self.config.cameras[camera_name].onvif.autotracking.zooming
             != ZoomingModeEnum.disabled
         ):
+            zoom_raw = round(status.Position.Zoom.x, 4)
+            zoom_min = self.cams[camera_name]["absolute_zoom_range"]["XRange"]["Min"]
+            zoom_max = self.cams[camera_name]["absolute_zoom_range"]["XRange"]["Max"]
             self.ptz_metrics[camera_name].zoom_level.value = numpy.interp(
-                round(status.Position.Zoom.x, 2),
-                [
-                    self.cams[camera_name]["absolute_zoom_range"]["XRange"]["Min"],
-                    self.cams[camera_name]["absolute_zoom_range"]["XRange"]["Max"],
-                ],
+                zoom_raw,
+                [zoom_min, zoom_max],
                 [0, 1],
             )
             logger.debug(
                 f"{camera_name}: Camera zoom level: {self.ptz_metrics[camera_name].zoom_level.value}"
+                f" (raw={zoom_raw}, range=[{zoom_min}, {zoom_max}])"
             )
 
     def _set_motor_stopped(self, camera_name: str) -> None:
@@ -1020,7 +1034,8 @@ class OnvifController:
             if camera_name not in self.position_tracker:
                 self.position_tracker[camera_name] = {
                     'last_position': None,
-                    'stable_since': None
+                    'stable_since': None,
+                    'track_zoom': False
                 }
 
             tracker = self.position_tracker[camera_name]
@@ -1053,7 +1068,8 @@ class OnvifController:
                 delta_tilt = abs(current_position['tilt'] - last_position['tilt'])
                 delta = max(delta_pan, delta_tilt)
 
-                if 'zoom' in current_position and 'zoom' in last_position:
+                if (tracker.get('track_zoom', False)
+                        and 'zoom' in current_position and 'zoom' in last_position):
                     delta_zoom = abs(current_position['zoom'] - last_position['zoom'])
                     delta = max(delta, delta_zoom)
 
