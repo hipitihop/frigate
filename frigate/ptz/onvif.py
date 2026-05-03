@@ -598,6 +598,10 @@ class OnvifController:
         self.cams[camera_name]["active"] = True
         self.ptz_metrics[camera_name].start_time.value = 0
         self.ptz_metrics[camera_name].stop_time.value = 0
+        # Preset return resets zoom to whatever the preset's zoom is — clear the
+        # accumulator so the next tracking session starts from the actual post-preset zoom.
+        if camera_name in self.position_tracker:
+            self.position_tracker[camera_name]['zoom_commanded'] = None
         move_request = self.cams[camera_name]["move_request"]
         preset_token = self.cams[camera_name]["presets"][preset]
 
@@ -644,6 +648,37 @@ class OnvifController:
             )
             return
 
+        # Accumulate zoom target across successive zoom-in calls to handle cameras that
+        # silently ignore AbsoluteMove commands within a deadband of the current position
+        # (e.g. Hikvision DS-2DE2A404IW-DE3: only 3 discrete zoom steps at 1/3, 2/3, 1.0;
+        # any target within 1/3 of the current position is ignored with no MoveStatus change).
+        # Autotrack sends small increments (e.g. 0.05) that never individually cross the
+        # threshold. By accumulating across calls, we build up to a target that the camera
+        # will actually execute (~7 frames at 0.05/frame = 0.35 > 0.3333 threshold).
+        # Camera-agnostic: for continuous-zoom cameras the first command lands and the
+        # accumulator resets immediately, leaving normal behaviour unchanged.
+        current_zoom = self.ptz_metrics[camera_name].zoom_level.value  # normalized 0-1
+        if zoom > current_zoom:
+            if camera_name in self.position_tracker:
+                tracker = self.position_tracker[camera_name]
+                last_commanded = tracker.get('zoom_commanded')
+                if last_commanded is None:
+                    last_commanded = current_zoom
+                # If actual zoom has caught up to the last commanded value, reset base
+                if abs(current_zoom - last_commanded) <= 0.02:
+                    last_commanded = current_zoom
+                zoom_step = zoom - current_zoom
+                zoom = min(1.0, last_commanded + zoom_step)
+                tracker['zoom_commanded'] = zoom
+                logger.debug(
+                    f"{camera_name}: Zoom accumulated: {zoom:.4f} "
+                    f"(base={last_commanded:.4f}, step={zoom_step:.4f}, actual={current_zoom:.4f})"
+                )
+        elif zoom < current_zoom:
+            # Zoom out — reset accumulator so next zoom-in starts fresh
+            if camera_name in self.position_tracker:
+                self.position_tracker[camera_name]['zoom_commanded'] = None
+
         self.cams[camera_name]["active"] = True
         self.ptz_metrics[camera_name].motor_stopped.clear()
         # Reset position tracker so a stale stable_since from the previous move doesn't
@@ -652,6 +687,8 @@ class OnvifController:
             self.position_tracker[camera_name]['stable_since'] = None
             self.position_tracker[camera_name]['last_position'] = None
             self.position_tracker[camera_name]['track_zoom'] = True
+            self.position_tracker[camera_name]['has_moved'] = False
+            self.position_tracker[camera_name]['command_time'] = time.time()
         logger.debug(
             f"{camera_name}: PTZ start time: {self.ptz_metrics[camera_name].frame_time.value}"
         )
@@ -1035,7 +1072,10 @@ class OnvifController:
                 self.position_tracker[camera_name] = {
                     'last_position': None,
                     'stable_since': None,
-                    'track_zoom': False
+                    'track_zoom': False,
+                    'has_moved': False,
+                    'command_time': None,
+                    'zoom_commanded': None,
                 }
 
             tracker = self.position_tracker[camera_name]
@@ -1043,8 +1083,16 @@ class OnvifController:
 
             # Thresholds
             POSITION_THRESHOLD = 0.01  # Position change threshold
-            STABLE_DURATION = 0.3      # Seconds position must be stable
+            STABLE_DURATION = 0.3      # Seconds position must be stable (pan/tilt)
             POSITION_EXPIRY = 5.0      # Seconds before position data is considered stale
+            # For zoom moves: grace period before stability detection kicks in.
+            # Handles cameras with AbsoluteMove reporting latency (e.g. Hikvision ~0.6s)
+            # and the case where the camera is already at the target zoom position.
+            ZOOM_GRACE_PERIOD = 0.5
+            # Hikvision zoom moves in discrete steps (~1/30 each) with ~0.3s inter-step
+            # pauses. STABLE_DURATION=0.3s fires at the first pause. Use a longer duration
+            # so the timer resets at each step and only fires when zoom genuinely stops.
+            ZOOM_STABLE_DURATION = 1.0
 
             logger.debug(
                 f"{camera_name}: Position - Pan: {current_position['pan']:.3f}, "
@@ -1078,14 +1126,27 @@ class OnvifController:
                     f"(pan: {delta_pan:.4f}, tilt: {delta_tilt:.4f})"
                 )
 
+                if delta >= POSITION_THRESHOLD:
+                    # Position is changing - movement in progress
+                    tracker['has_moved'] = True
+
                 if delta < POSITION_THRESHOLD:
-                    # Position hasn't changed significantly
-                    if tracker['stable_since'] is None:
+                    # For zoom moves, suppress stability detection until the camera has
+                    # demonstrably moved OR the grace period has elapsed. This prevents
+                    # premature motor_stopped when the camera has AbsoluteMove reporting
+                    # latency or is already at the target zoom position.
+                    if (tracker.get('track_zoom', False)
+                            and not tracker.get('has_moved', True)
+                            and tracker.get('command_time') is not None
+                            and (current_position['time'] - tracker['command_time']) < ZOOM_GRACE_PERIOD):
+                        pass  # wait for movement or grace period
+                    elif tracker['stable_since'] is None:
                         tracker['stable_since'] = current_position['time']
                         logger.debug(f"{camera_name}: Position stable, starting timer")
                     else:
                         stable_duration = current_position['time'] - tracker['stable_since']
-                        if stable_duration >= STABLE_DURATION:
+                        required = ZOOM_STABLE_DURATION if tracker.get('track_zoom', False) else STABLE_DURATION
+                        if stable_duration >= required:
                             # Position has been stable long enough - movement complete
                             if not self.ptz_metrics[camera_name].motor_stopped.is_set():
                                 logger.debug(
