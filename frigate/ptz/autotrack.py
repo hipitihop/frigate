@@ -212,6 +212,7 @@ class PtzAutoTracker:
         self.move_coefficients: dict[str, object] = {}
         self.zoom_time: dict[str, float] = {}
         self.zoom_factor: dict[str, object] = {}
+        self.zoom_out_on_loss: dict[str, bool] = {}
 
         # if cam is set to autotrack, onvif should be set up
         for camera, camera_config in self.config.cameras.items():
@@ -249,6 +250,7 @@ class PtzAutoTracker:
         self.move_metrics[camera] = []
         self.intercept[camera] = None
         self.move_coefficients[camera] = []
+        self.zoom_out_on_loss[camera] = False
 
         self.move_queues[camera] = asyncio.Queue()
         self.move_queue_locks[camera] = asyncio.Lock()
@@ -895,6 +897,7 @@ class PtzAutoTracker:
         # Check variance
         stdev_list = np.std(velocities, axis=0)
         high_variances = np.any(stdev_list > var_thresh)
+        mean_velocity = np.mean(velocities, axis=0)  # capture before rounding for CV
 
         # Check direction difference
         velocities = np.round(velocities)
@@ -926,10 +929,19 @@ class PtzAutoTracker:
 
         # Variance and delta: soft scale instead of binary zero — prevents the
         # valid→full / invalid→zero oscillation that drives pan runaway (Bug 6)
+        # Both use CV (coefficient of variation) = metric / |mean_velocity|:
+        # High metric + high mean_velocity → low CV → reliable signal.
+        # High metric + low mean_velocity → high CV → noise, attenuate.
+        # The max(mean_magnitude, 1.0) floor preserves old behaviour for near-static subjects.
         stdev_max = float(np.max(stdev_list))
         delta_max = float(np.max(delta))
-        var_scale = max(0.0, 1.0 - stdev_max / var_thresh)
-        delta_scale = max(0.0, 1.0 - delta_max / delta_thresh)
+        mean_magnitude = float(np.linalg.norm(mean_velocity))
+        cv = stdev_max / max(mean_magnitude, 1.0)
+        cv_thresh = 2.0
+        var_scale = max(0.0, 1.0 - cv / cv_thresh)
+        cd = delta_max / max(mean_magnitude, 1.0)
+        cd_thresh = 2.0
+        delta_scale = max(0.0, 1.0 - cd / cd_thresh)
         scale = min(var_scale, delta_scale)
 
         if scale == 0.0:
@@ -950,7 +962,7 @@ class PtzAutoTracker:
 
         if scale < 1.0:
             logger.debug(
-                f"{camera}: Soft-scaling velocity by {scale:.2f} (stdev_max={stdev_max:.1f}, delta_max={delta_max:.1f})"
+                f"{camera}: Soft-scaling velocity by {scale:.2f} (cv={cv:.2f}, cd={cd:.2f}, stdev_max={stdev_max:.1f}, mean_mag={mean_magnitude:.1f}, delta_max={delta_max:.1f})"
             )
         else:
             logger.debug(f"{camera}: Valid velocity")
@@ -1466,6 +1478,7 @@ class PtzAutoTracker:
                     "max_target_box": AUTOTRACKING_MAX_AREA_RATIO
                     ** (1 / self.zoom_factor[camera])
                 }
+                self.zoom_out_on_loss[camera] = True
 
     async def camera_maintenance(self, camera):
         # bail and don't check anything if we're calibrating or tracking an object
@@ -1485,6 +1498,15 @@ class PtzAutoTracker:
         # regularly update camera status
         if not self.ptz_metrics[camera].motor_stopped.is_set():
             await self.onvif.get_camera_status(camera)
+
+        # zoom out immediately on object loss to maximise FOV for re-acquisition
+        if self.zoom_out_on_loss[camera]:
+            self.zoom_out_on_loss[camera] = False
+            if self.ptz_metrics[camera].zoom_level.value > 0:
+                logger.debug(
+                    f"{camera}: Object lost — zooming out to widen FOV for re-acquisition"
+                )
+                await self.onvif._zoom_absolute(camera, 0, 1)
 
         # return to preset if tracking is over
         if (
