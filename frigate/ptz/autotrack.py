@@ -906,16 +906,8 @@ class PtzAutoTracker:
             dir_thresh = 0.6 if np.all(delta < delta_thresh / 2) else dir_thresh
             invalid_dirs = cosine_sim < dir_thresh
 
-        # Combine
-        invalid = (
-            invalid_x_mags
-            or invalid_y_mags
-            or invalid_dirs
-            or invalid_delta
-            or high_variances
-        )
-
-        if invalid:
+        # Magnitude and direction checks: binary invalidity (physically nonsense velocity)
+        if invalid_x_mags or invalid_y_mags or invalid_dirs:
             logger.debug(
                 f"{camera}: Invalid velocity: {tuple(np.round(velocities, 2).flatten().astype(int))}: Invalid because: "
                 + ", ".join(
@@ -925,18 +917,44 @@ class PtzAutoTracker:
                             ("invalid_x_mags", invalid_x_mags),
                             ("invalid_y_mags", invalid_y_mags),
                             ("invalid_dirs", invalid_dirs),
-                            ("invalid_delta", invalid_delta),
-                            ("high_variances", high_variances),
                         ]
                         if is_invalid
                     ]
                 )
             )
-            # invalid velocity
             return False, np.zeros((4,))
+
+        # Variance and delta: soft scale instead of binary zero — prevents the
+        # valid→full / invalid→zero oscillation that drives pan runaway (Bug 6)
+        stdev_max = float(np.max(stdev_list))
+        delta_max = float(np.max(delta))
+        var_scale = max(0.0, 1.0 - stdev_max / var_thresh)
+        delta_scale = max(0.0, 1.0 - delta_max / delta_thresh)
+        scale = min(var_scale, delta_scale)
+
+        if scale == 0.0:
+            logger.debug(
+                f"{camera}: Invalid velocity: {tuple(np.round(velocities, 2).flatten().astype(int))}: Fully attenuated because: "
+                + ", ".join(
+                    [
+                        var_name
+                        for var_name, is_invalid in [
+                            ("high_variances", high_variances),
+                            ("invalid_delta", invalid_delta),
+                        ]
+                        if is_invalid
+                    ]
+                )
+            )
+            return False, np.zeros((4,))
+
+        if scale < 1.0:
+            logger.debug(
+                f"{camera}: Soft-scaling velocity by {scale:.2f} (stdev_max={stdev_max:.1f}, delta_max={delta_max:.1f})"
+            )
         else:
-            logger.debug(f"{camera}: Valid velocity ")
-            return True, velocities.flatten()
+            logger.debug(f"{camera}: Valid velocity")
+        return True, velocities.flatten() * scale
 
     def _get_distance_threshold(self, camera: str, obj: TrackedObject):
         # Returns true if Euclidean distance from object to center of frame is
