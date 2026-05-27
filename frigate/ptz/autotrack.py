@@ -37,6 +37,15 @@ from frigate.util.image import SharedMemoryFrameManager, intersection_over_union
 
 logger = logging.getLogger(__name__)
 
+# Widen hysteresis dead zone to prevent zoom oscillation on stationary subjects.
+# Upstream defaults (0.95 / 1.1) give a 15% dead zone which is too narrow —
+# a single 0.05 relative zoom step can push the bbox across both thresholds,
+# causing zoom-in → zoom-out → zoom-in loops.
+# 30% dead zone (0.85 / 1.15): zoom in only when bbox < 85% of max, zoom out
+# only when bbox > 115% of max.
+AUTOTRACKING_ZOOM_IN_HYSTERESIS = 0.85
+AUTOTRACKING_ZOOM_OUT_HYSTERESIS = 1.15
+
 
 def ptz_moving_at_frame_time(frame_time, ptz_start_time, ptz_stop_time):
     # Determine if the PTZ was in motion at the set frame time
@@ -1359,6 +1368,8 @@ class PtzAutoTracker:
         return self.tracked_object[camera]["region"]
 
     def autotrack_object(self, camera: str, obj: TrackedObject):
+        if camera not in self.config.cameras:
+            return
         camera_config = self.config.cameras[camera]
 
         if camera_config.onvif.autotracking.enabled:
