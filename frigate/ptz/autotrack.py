@@ -371,15 +371,62 @@ class PtzAutoTracker:
 
         logger.info(f"Camera calibration for {camera} in progress")
 
-        # zoom levels test
+        # pan/tilt calibration first - zoom AbsoluteMove causes position drift that takes ~15s to
+        # settle; running pan/tilt first ensures measurements are taken from a stable position
+        await self.onvif._move_to_preset(
+            camera,
+            self.config.cameras[camera].onvif.autotracking.return_preset.lower(),
+        )
+        self.ptz_metrics[camera].reset.set()
+        self.ptz_metrics[camera].motor_stopped.clear()
+
+        # Wait until the camera finishes moving
+        while not self.ptz_metrics[camera].motor_stopped.is_set():
+            await self.onvif.get_camera_status(camera)
+
+        for step in range(num_steps):
+            pan = step_sizes[step]
+            tilt = step_sizes[step]
+
+            start_time = time.time()
+            await self.onvif._move_relative(camera, pan, tilt, 0, 1)
+
+            # Wait until the camera finishes moving
+            while not self.ptz_metrics[camera].motor_stopped.is_set():
+                await self.onvif.get_camera_status(camera)
+            stop_time = time.time()
+
+            self.move_metrics[camera].append(
+                {
+                    "pan": pan,
+                    "tilt": tilt,
+                    "start_timestamp": start_time,
+                    "end_timestamp": stop_time,
+                }
+            )
+
+            await self.onvif._move_to_preset(
+                camera,
+                self.config.cameras[camera].onvif.autotracking.return_preset.lower(),
+            )
+            self.ptz_metrics[camera].reset.set()
+            self.ptz_metrics[camera].motor_stopped.clear()
+
+            # Wait until the camera finishes moving
+            while not self.ptz_metrics[camera].motor_stopped.is_set():
+                await self.onvif.get_camera_status(camera)
+
+            logger.info(
+                f"Calibration for {camera} in progress: {round((step / num_steps) * 100)}% complete"
+            )
+
+        # zoom levels test - runs after pan/tilt so zoom-induced position drift doesn't corrupt measurements
         self.zoom_time[camera] = 0
 
         if (
             self.config.cameras[camera].onvif.autotracking.zooming
             != ZoomingModeEnum.disabled
         ):
-            logger.info(f"Calibration for {camera} in progress: 0% complete")
-
             for i in range(2):
                 # absolute move to 0 - fully zoomed out
                 await self.onvif._zoom_absolute(
@@ -479,53 +526,6 @@ class PtzAutoTracker:
         else:
             self.ptz_metrics[camera].max_zoom.value = 1
             self.ptz_metrics[camera].min_zoom.value = 0
-
-        await self.onvif._move_to_preset(
-            camera,
-            self.config.cameras[camera].onvif.autotracking.return_preset.lower(),
-        )
-        self.ptz_metrics[camera].reset.set()
-        self.ptz_metrics[camera].motor_stopped.clear()
-
-        # Wait until the camera finishes moving
-        while not self.ptz_metrics[camera].motor_stopped.is_set():
-            await self.onvif.get_camera_status(camera)
-
-        for step in range(num_steps):
-            pan = step_sizes[step]
-            tilt = step_sizes[step]
-
-            start_time = time.time()
-            await self.onvif._move_relative(camera, pan, tilt, 0, 1)
-
-            # Wait until the camera finishes moving
-            while not self.ptz_metrics[camera].motor_stopped.is_set():
-                await self.onvif.get_camera_status(camera)
-            stop_time = time.time()
-
-            self.move_metrics[camera].append(
-                {
-                    "pan": pan,
-                    "tilt": tilt,
-                    "start_timestamp": start_time,
-                    "end_timestamp": stop_time,
-                }
-            )
-
-            await self.onvif._move_to_preset(
-                camera,
-                self.config.cameras[camera].onvif.autotracking.return_preset.lower(),
-            )
-            self.ptz_metrics[camera].reset.set()
-            self.ptz_metrics[camera].motor_stopped.clear()
-
-            # Wait until the camera finishes moving
-            while not self.ptz_metrics[camera].motor_stopped.is_set():
-                await self.onvif.get_camera_status(camera)
-
-            logger.info(
-                f"Calibration for {camera} in progress: {round((step / num_steps) * 100)}% complete"
-            )
 
         self.calibrating[camera] = False
 
