@@ -46,6 +46,19 @@ logger = logging.getLogger(__name__)
 AUTOTRACKING_ZOOM_IN_HYSTERESIS = 0.85
 AUTOTRACKING_ZOOM_OUT_HYSTERESIS = 1.15
 
+# Cap zoom RelativeMove magnitude per step. Upstream formula produces large values
+# (0.55–0.91) when the subject is much smaller than the target box, causing overshoot:
+# two large steps fire in rapid succession, the camera over-zooms, then zoom-out fires.
+# Capping at 0.2 means 3–5 gradual steps to reach the target; each step is verified
+# against the actual bbox before the next fires. Applies to both zoom-in and zoom-out.
+AUTOTRACKING_ZOOM_STEP_MAX = 0.2
+
+# Minimum time (seconds) between consecutive zoom-only RelativeMove commands.
+# motor_stopped fires on pan/tilt stability only, so zoom commands can stack while
+# the camera is still executing the previous zoom step (~0.8–1.0s per ±0.2 step).
+# This lockout ensures at most one zoom command fires per settle window.
+AUTOTRACKING_ZOOM_SETTLE_TIME = 1.5
+
 
 def ptz_moving_at_frame_time(frame_time, ptz_start_time, ptz_stop_time):
     # Determine if the PTZ was in motion at the set frame time
@@ -222,6 +235,7 @@ class PtzAutoTracker:
         self.zoom_time: dict[str, float] = {}
         self.zoom_factor: dict[str, object] = {}
         self.zoom_out_on_loss: dict[str, bool] = {}
+        self._zoom_last_commanded: dict[str, float] = {}
 
         # if cam is set to autotrack, onvif should be set up
         for camera, camera_config in self.config.cameras.items():
@@ -1269,6 +1283,17 @@ class PtzAutoTracker:
     ):
         camera_config = self.config.cameras[camera]
 
+        # Rate-limit all zoom commands (zoom-only AND pan+tilt+zoom combined).
+        # motor_stopped fires on pan/tilt stability only, so zoom steps can stack
+        # while the camera is still executing the previous one (~0.8–1.0s per ±0.2).
+        # This applies in both _autotrack_move_zoom_only and _autotrack_move_ptz.
+        elapsed = time.time() - self._zoom_last_commanded.get(camera, 0)
+        if elapsed < AUTOTRACKING_ZOOM_SETTLE_TIME:
+            logger.debug(
+                f"{camera}: Zoom suppressed (settle lockout: {elapsed:.2f}s < {AUTOTRACKING_ZOOM_SETTLE_TIME}s)"
+            )
+            return 0
+
         # frame width and height
         camera_width = camera_config.frame_shape[1]
         camera_height = camera_config.frame_shape[0]
@@ -1357,7 +1382,13 @@ class PtzAutoTracker:
                         # zoom in
                         zoom = 1 - zoom if zoom > 0 else (zoom * 2 + 1)
 
+                    # cap step magnitude to prevent overshoot on large initial zoom amounts
+                    zoom = max(min(zoom, AUTOTRACKING_ZOOM_STEP_MAX), -AUTOTRACKING_ZOOM_STEP_MAX)
+
         logger.debug(f"{camera}: Zooming: {result} Zoom amount: {zoom}")
+
+        if zoom != 0:
+            self._zoom_last_commanded[camera] = time.time()
 
         return zoom
 
@@ -1490,6 +1521,8 @@ class PtzAutoTracker:
                     ** (1 / self.zoom_factor[camera])
                 }
                 self.zoom_out_on_loss[camera] = True
+                # Clear zoom lockout so the next tracking session starts fresh.
+                self._zoom_last_commanded[camera] = 0
 
     async def camera_maintenance(self, camera):
         # bail and don't check anything if we're calibrating or tracking an object
