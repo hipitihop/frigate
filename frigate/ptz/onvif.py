@@ -570,20 +570,20 @@ class OnvifController:
             }
             move_request.Translation.Zoom.x = zoom
 
-        await self.cams[camera_name]["ptz"].RelativeMove(move_request)
-
-        # reset after the move request
-        move_request.Translation.PanTilt.x = 0
-        move_request.Translation.PanTilt.y = 0
-
-        if (
-            "zoom-r" in self.cams[camera_name]["features"]
-            and self.config.cameras[camera_name].onvif.autotracking.zooming
-            == ZoomingModeEnum.relative
-        ):
-            move_request.Translation.Zoom.x = 0
-
-        self.cams[camera_name]["active"] = False
+        try:
+            await self.cams[camera_name]["ptz"].RelativeMove(move_request)
+        except Exception as e:
+            logger.warning(f"{camera_name}: RelativeMove failed: {e}")
+        finally:
+            move_request.Translation.PanTilt.x = 0
+            move_request.Translation.PanTilt.y = 0
+            if (
+                "zoom-r" in self.cams[camera_name]["features"]
+                and self.config.cameras[camera_name].onvif.autotracking.zooming
+                == ZoomingModeEnum.relative
+            ):
+                move_request.Translation.Zoom.x = 0
+            self.cams[camera_name]["active"] = False
 
     async def _move_to_preset(self, camera_name: str, preset: str) -> None:
         if isinstance(preset, bytes):
@@ -605,14 +605,17 @@ class OnvifController:
         move_request = self.cams[camera_name]["move_request"]
         preset_token = self.cams[camera_name]["presets"][preset]
 
-        await self.cams[camera_name]["ptz"].GotoPreset(
-            {
-                "ProfileToken": move_request.ProfileToken,
-                "PresetToken": preset_token,
-            }
-        )
-
-        self.cams[camera_name]["active"] = False
+        try:
+            await self.cams[camera_name]["ptz"].GotoPreset(
+                {
+                    "ProfileToken": move_request.ProfileToken,
+                    "PresetToken": preset_token,
+                }
+            )
+        except Exception as e:
+            logger.warning(f"{camera_name}: GotoPreset failed: {e}")
+        finally:
+            self.cams[camera_name]["active"] = False
 
     async def _zoom(self, camera_name: str, command: OnvifCommandEnum) -> None:
         if self.cams[camera_name]["active"]:
@@ -713,9 +716,12 @@ class OnvifController:
 
         logger.debug(f"{camera_name}: Absolute zoom: {zoom}")
 
-        await self.cams[camera_name]["ptz"].AbsoluteMove(move_request)
-
-        self.cams[camera_name]["active"] = False
+        try:
+            await self.cams[camera_name]["ptz"].AbsoluteMove(move_request)
+        except Exception as e:
+            logger.warning(f"{camera_name}: AbsoluteMove failed: {e}")
+        finally:
+            self.cams[camera_name]["active"] = False
 
     async def _focus(self, camera_name: str, command: OnvifCommandEnum) -> None:
         if self.cams[camera_name]["active"]:
@@ -974,7 +980,7 @@ class OnvifController:
             try:
                 status = await self.cams[camera_name]["ptz"].GetStatus(status_request)
             except Exception:
-                pass  # We're unsupported, that'll be reported in the next check.
+                return  # Can't check status without a valid response.
 
             # Check if position-based detection is enabled
             if ptz_idle_method == "position":
